@@ -2,579 +2,291 @@ package Data_Map_Internal
 
 type CompareFn func(a, b interface{}) int
 
-const maxDegree = 6
-const minItems = (maxDegree - 1) / 2
-
 type Item struct {
 	Key   interface{}
 	Value interface{}
 }
 
-type Node struct {
-	items    []Item
-	children []*Node
-}
-
-func (n *Node) clone() *Node {
-	newNode := &Node{
-		items:    make([]Item, len(n.items), maxDegree),
-		children: make([]*Node, len(n.children), maxDegree+1),
-	}
-	copy(newNode.items, n.items)
-	copy(newNode.children, n.children)
-	return newNode
-}
-
-func (n *Node) find(key interface{}, cmp CompareFn) (int, bool) {
-	for i, item := range n.items {
-		c := cmp(key, item.Key)
-		if c == 0 {
-			return i, true
-		} else if c < 0 {
-			return i, false
-		}
-	}
-	return len(n.items), false
-}
-
 type BTree struct {
-	root    *Node
-	size    int
+	raw     *gopurs_runtime.OrdMap
 	compare CompareFn
 }
+
 type anyValuer interface {
 	AnyVal() any
 }
 
-func asTree(m interface{}) *BTree {
-	if val, ok := m.(anyValuer); ok {
-		return val.AnyVal().(*BTree)
+func toMapVal(x interface{}) gopurs_runtime.Value {
+	if v, ok := x.(gopurs_runtime.Value); ok {
+		return v
 	}
-	return m.(*BTree)
+	return gopurs_runtime.Any(x)
 }
 
-// A comparator belongs to this operation; never mutate a shared persistent tree.
+func fromMapVal(v gopurs_runtime.Value) interface{} {
+	if v.Type == gopurs_runtime.TypeAny {
+		return v.PtrVal()
+	}
+	return v
+}
+
+func wrapCompare(cmp CompareFn) func(gopurs_runtime.Value, gopurs_runtime.Value) int {
+	return func(a, b gopurs_runtime.Value) int {
+		return cmp(fromMapVal(a), fromMapVal(b))
+	}
+}
+
+func asOrdMap(m interface{}) *gopurs_runtime.OrdMap {
+	switch v := m.(type) {
+	case gopurs_runtime.Value:
+		if v.Type == gopurs_runtime.TypeOrdMap {
+			return gopurs_runtime.AsOrdMap(v)
+		}
+		if v.Type == gopurs_runtime.TypeAny {
+			return asOrdMap(v.PtrVal())
+		}
+		return gopurs_runtime.AsOrdMap(v)
+	case *BTree:
+		if v == nil || v.raw == nil {
+			return gopurs_runtime.AsOrdMap(gopurs_runtime.OrdMapEmptyVal)
+		}
+		return v.raw
+	case *gopurs_runtime.OrdMap:
+		if v == nil {
+			return gopurs_runtime.AsOrdMap(gopurs_runtime.OrdMapEmptyVal)
+		}
+		return v
+	case anyValuer:
+		return asOrdMap(v.AnyVal())
+	default:
+		return gopurs_runtime.AsOrdMap(gopurs_runtime.OrdMapEmptyVal)
+	}
+}
+
+func asTree(m interface{}) *BTree {
+	if b, ok := m.(*BTree); ok && b != nil {
+		return b
+	}
+	return &BTree{raw: asOrdMap(m)}
+}
+
 func (t *BTree) withCompare(cmp CompareFn) *BTree {
-	copied := *t
-	copied.compare = cmp
-	return &copied
+	return &BTree{raw: t.raw, compare: cmp}
 }
 
 func newBTree(cmp CompareFn) *BTree {
-	return &BTree{compare: cmp}
+	return &BTree{
+		raw:     gopurs_runtime.AsOrdMap(gopurs_runtime.OrdMapEmptyVal),
+		compare: cmp,
+	}
 }
 
-func (t *BTree) Size() int { return t.size }
+func (t *BTree) Size() int {
+	if t == nil || t.raw == nil {
+		return 0
+	}
+	return t.raw.Size()
+}
 
 func (t *BTree) Lookup(key interface{}) (interface{}, bool) {
-	if t.root == nil {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
 		return nil, false
 	}
-	return t.root.lookup(key, t.compare)
-}
-
-func (n *Node) lookup(key interface{}, cmp CompareFn) (interface{}, bool) {
-	i, found := n.find(key, cmp)
-	if found {
-		return n.items[i].Value, true
-	}
-	if len(n.children) == 0 {
+	val, ok := t.raw.LookupCmp(toMapVal(key), wrapCompare(t.compare))
+	if !ok {
 		return nil, false
 	}
-	return n.children[i].lookup(key, cmp)
+	return fromMapVal(val), true
 }
 
 func (t *BTree) Insert(key, value interface{}) *BTree {
-	if t.root == nil {
-		return &BTree{
-			root:    &Node{items: []Item{{key, value}}},
-			size:    1,
-			compare: t.compare,
-		}
-	}
-
-	newRoot, splitItem, rightNode, replaced := t.root.insert(key, value, t.compare)
-	newSize := t.size
-	if !replaced {
-		newSize++
-	}
-
-	if rightNode != nil {
-		// Root split
-		return &BTree{
-			root: &Node{
-				items:    []Item{splitItem},
-				children: []*Node{newRoot, rightNode},
-			},
-			size:    newSize,
-			compare: t.compare,
-		}
-	}
-
-	return &BTree{
-		root:    newRoot,
-		size:    newSize,
-		compare: t.compare,
-	}
-}
-
-func (n *Node) insert(key, value interface{}, cmp CompareFn) (*Node, Item, *Node, bool) {
-	i, found := n.find(key, cmp)
-	// The item list always changes, so it is copied with room for the single
-	// item the insert path may append before a split. The child list is copied
-	// only when this node actually descends; a value replacement can share it
-	// because published nodes are never mutated.
-	newNode := &Node{
-		items: make([]Item, len(n.items), len(n.items)+1),
-	}
-	copy(newNode.items, n.items)
-
-	if found {
-		newNode.children = n.children
-		newNode.items[i].Value = value
-		return newNode, Item{}, nil, true
-	}
-
-	var replaced bool
-	var splitItem Item
-	var rightChild *Node
-
-	if len(n.children) == 0 {
-		newNode.children = nil
-		newNode.items = append(newNode.items, Item{})
-		copy(newNode.items[i+1:], newNode.items[i:])
-		newNode.items[i] = Item{key, value}
-	} else {
-		newNode.children = make([]*Node, len(n.children), len(n.children)+1)
-		copy(newNode.children, n.children)
-		var childNew *Node
-		childNew, splitItem, rightChild, replaced = n.children[i].insert(key, value, cmp)
-		newNode.children[i] = childNew
-		if rightChild != nil {
-			newNode.items = append(newNode.items, Item{})
-			copy(newNode.items[i+1:], newNode.items[i:])
-			newNode.items[i] = splitItem
-
-			newNode.children = append(newNode.children, nil)
-			copy(newNode.children[i+2:], newNode.children[i+1:])
-			newNode.children[i+1] = rightChild
-		}
-	}
-
-	if len(newNode.items) >= maxDegree {
-		mid := maxDegree / 2
-		upItem := newNode.items[mid]
-
-		rightNode := &Node{
-			items: make([]Item, len(newNode.items[mid+1:]), maxDegree),
-		}
-		copy(rightNode.items, newNode.items[mid+1:])
-		if len(newNode.children) > 0 {
-			rightNode.children = make([]*Node, len(newNode.children[mid+1:]), maxDegree+1)
-			copy(rightNode.children, newNode.children[mid+1:])
-			newNode.children = newNode.children[:mid+1]
-		}
-		newNode.items = newNode.items[:mid]
-
-		return newNode, upItem, rightNode, replaced
-	}
-
-	return newNode, Item{}, nil, replaced
+	nr := t.raw.InsertCmp(toMapVal(key), toMapVal(value), wrapCompare(t.compare))
+	return &BTree{raw: nr, compare: t.compare}
 }
 
 func (t *BTree) Delete(key interface{}) *BTree {
-	if t.root == nil {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
 		return t
 	}
-
-	newRoot, deleted := t.root.delete(key, t.compare)
-	if !deleted {
-		return t // unchanged
+	nr := t.raw.DeleteCmp(toMapVal(key), wrapCompare(t.compare))
+	if nr == t.raw {
+		return t
 	}
-
-	// If root has no items and has one child, the child becomes the new root
-	if len(newRoot.items) == 0 && len(newRoot.children) == 1 {
-		newRoot = newRoot.children[0]
-	} else if len(newRoot.items) == 0 && len(newRoot.children) == 0 {
-		newRoot = nil
-	}
-
-	return &BTree{
-		root:    newRoot,
-		size:    t.size - 1,
-		compare: t.compare,
-	}
-}
-
-func (n *Node) delete(key interface{}, cmp CompareFn) (*Node, bool) {
-	i, found := n.find(key, cmp)
-	newNode := n.clone()
-
-	if len(n.children) == 0 {
-		if found {
-			// Leaf node, just remove the item
-			newNode.items = append(newNode.items[:i], newNode.items[i+1:]...)
-			return newNode, true
-		}
-		return nil, false
-	}
-
-	if found {
-		// Internal node, replace with predecessor
-		// Predecessor is the largest item in children[i]
-		predChild, predItem := n.children[i].deleteMax()
-		newNode.items[i] = predItem
-		newNode.children[i] = predChild
-
-		newNode.rebalanceChild(i)
-		return newNode, true
-	}
-
-	// Not found, go down to children[i]
-	childNew, deleted := n.children[i].delete(key, cmp)
-	if !deleted {
-		return nil, false
-	}
-	newNode.children[i] = childNew
-	newNode.rebalanceChild(i)
-	return newNode, true
-}
-
-func (n *Node) deleteMax() (*Node, Item) {
-	newNode := n.clone()
-	if len(n.children) == 0 {
-		item := newNode.items[len(newNode.items)-1]
-		newNode.items = newNode.items[:len(newNode.items)-1]
-		return newNode, item
-	}
-
-	lastIdx := len(n.children) - 1
-	childNew, item := n.children[lastIdx].deleteMax()
-	newNode.children[lastIdx] = childNew
-	newNode.rebalanceChild(lastIdx)
-	return newNode, item
-}
-
-// rebalanceChild ensures children[i] has at least minItems items.
-// If it doesn't, it borrows from a sibling or merges.
-func (n *Node) rebalanceChild(i int) {
-	child := n.children[i]
-	if len(child.items) >= minItems {
-		return
-	}
-
-	// Try borrowing from left sibling
-	if i > 0 && len(n.children[i-1].items) > minItems {
-		leftSib := n.children[i-1].clone()
-		newChild := child.clone()
-
-		// Move n.items[i-1] down to child
-		newChild.items = append([]Item{n.items[i-1]}, newChild.items...)
-		if len(leftSib.children) > 0 {
-			newChild.children = append([]*Node{leftSib.children[len(leftSib.children)-1]}, newChild.children...)
-			leftSib.children = leftSib.children[:len(leftSib.children)-1]
-		}
-
-		// Move leftSib's last item up to n
-		n.items[i-1] = leftSib.items[len(leftSib.items)-1]
-		leftSib.items = leftSib.items[:len(leftSib.items)-1]
-
-		n.children[i-1] = leftSib
-		n.children[i] = newChild
-		return
-	}
-
-	// Try borrowing from right sibling
-	if i < len(n.children)-1 && len(n.children[i+1].items) > minItems {
-		rightSib := n.children[i+1].clone()
-		newChild := child.clone()
-
-		// Move n.items[i] down to child
-		newChild.items = append(newChild.items, n.items[i])
-		if len(rightSib.children) > 0 {
-			newChild.children = append(newChild.children, rightSib.children[0])
-			rightSib.children = rightSib.children[1:]
-		}
-
-		// Move rightSib's first item up to n
-		n.items[i] = rightSib.items[0]
-		rightSib.items = rightSib.items[1:]
-
-		n.children[i+1] = rightSib
-		n.children[i] = newChild
-		return
-	}
-
-	// Must merge. We merge child and a sibling.
-	if i > 0 {
-		// Merge children[i-1] and children[i]
-		leftSib := n.children[i-1].clone()
-		// Bring n.items[i-1] down
-		leftSib.items = append(leftSib.items, n.items[i-1])
-		leftSib.items = append(leftSib.items, child.items...)
-		if len(child.children) > 0 {
-			leftSib.children = append(leftSib.children, child.children...)
-		}
-
-		// Remove n.items[i-1] and n.children[i]
-		n.items = append(n.items[:i-1], n.items[i:]...)
-		n.children = append(n.children[:i], n.children[i+1:]...)
-		n.children[i-1] = leftSib
-	} else {
-		// Merge children[i] and children[i+1]
-		newChild := child.clone()
-		rightSib := n.children[i+1]
-
-		newChild.items = append(newChild.items, n.items[i])
-		newChild.items = append(newChild.items, rightSib.items...)
-		if len(rightSib.children) > 0 {
-			newChild.children = append(newChild.children, rightSib.children...)
-		}
-
-		n.items = append(n.items[:i], n.items[i+1:]...)
-		n.children = append(n.children[:i+1], n.children[i+2:]...)
-		n.children[i] = newChild
-	}
+	return &BTree{raw: nr, compare: t.compare}
 }
 
 type FoldFn func(acc, key, value interface{}) interface{}
 
 func (t *BTree) Foldl(f FoldFn, acc interface{}) interface{} {
-	if t.root == nil {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
 		return acc
 	}
-	return t.root.foldl(f, acc)
-}
-
-func (n *Node) foldl(f FoldFn, acc interface{}) interface{} {
-	if len(n.children) == 0 {
-		for _, item := range n.items {
-			acc = f(acc, item.Key, item.Value)
-		}
-		return acc
-	}
-
-	for i, item := range n.items {
-		acc = n.children[i].foldl(f, acc)
-		acc = f(acc, item.Key, item.Value)
-	}
-	acc = n.children[len(n.items)].foldl(f, acc)
-	return acc
+	cur := acc
+	t.raw.FoldlWithKey(gopurs_runtime.Value{}, func(_, k, v gopurs_runtime.Value) gopurs_runtime.Value {
+		cur = f(cur, fromMapVal(k), fromMapVal(v))
+		return gopurs_runtime.Value{}
+	})
+	return cur
 }
 
 func (t *BTree) Foldr(f FoldFn, acc interface{}) interface{} {
-	if t.root == nil {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
 		return acc
 	}
-	return t.root.foldr(f, acc)
-}
-
-func (n *Node) foldr(f FoldFn, acc interface{}) interface{} {
-	if len(n.children) == 0 {
-		for i := len(n.items) - 1; i >= 0; i-- {
-			item := n.items[i]
-			acc = f(acc, item.Key, item.Value)
-		}
-		return acc
-	}
-
-	acc = n.children[len(n.items)].foldr(f, acc)
-	for i := len(n.items) - 1; i >= 0; i-- {
-		item := n.items[i]
-		acc = f(acc, item.Key, item.Value)
-		acc = n.children[i].foldr(f, acc)
-	}
-	return acc
+	cur := acc
+	t.raw.FoldrWithKey(gopurs_runtime.Value{}, func(_, k, v gopurs_runtime.Value) gopurs_runtime.Value {
+		cur = f(cur, fromMapVal(k), fromMapVal(v))
+		return gopurs_runtime.Value{}
+	})
+	return cur
 }
 
 func (t *BTree) Keys() []interface{} {
-	keys := make([]interface{}, 0, t.size)
-	res := t.Foldl(func(acc, key, value interface{}) interface{} {
-		return append(acc.([]interface{}), key)
-	}, keys)
-	return res.([]interface{})
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
+		return []interface{}{}
+	}
+	keys := make([]interface{}, 0, t.raw.Size())
+	t.raw.FoldlWithKey(gopurs_runtime.Value{}, func(_, k, _ gopurs_runtime.Value) gopurs_runtime.Value {
+		keys = append(keys, fromMapVal(k))
+		return gopurs_runtime.Value{}
+	})
+	return keys
 }
 
 func (t *BTree) Values() []interface{} {
-	values := make([]interface{}, 0, t.size)
-	res := t.Foldl(func(acc, key, value interface{}) interface{} {
-		return append(acc.([]interface{}), value)
-	}, values)
-	return res.([]interface{})
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
+		return []interface{}{}
+	}
+	values := make([]interface{}, 0, t.raw.Size())
+	t.raw.FoldlWithKey(gopurs_runtime.Value{}, func(_, _, v gopurs_runtime.Value) gopurs_runtime.Value {
+		values = append(values, fromMapVal(v))
+		return gopurs_runtime.Value{}
+	})
+	return values
 }
 
 type CombineFn func(v1, v2 interface{}) interface{}
 
 func (t *BTree) UnionWith(other *BTree, f CombineFn) *BTree {
-	if t.size == 0 {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
 		return other
 	}
-	if other.size == 0 {
+	if other == nil || other.raw == nil || other.raw.Size() == 0 {
 		return t
 	}
-
-	res := t
-	finalRes := other.Foldl(func(acc, key, value interface{}) interface{} {
-		tree := asTree(acc)
-		existing, ok := tree.Lookup(key)
-		if ok {
-			newVal := f(existing, value)
-			return tree.Insert(key, newVal)
-		}
-		return tree.Insert(key, value)
-	}, res)
-
-	return asTree(finalRes)
+	nr := t.raw.UnionWithCmp(other.raw, wrapCompare(t.compare), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a), fromMapVal(b)))
+	}, false)
+	return &BTree{raw: nr, compare: t.compare}
 }
 
-// PureScript maps of the same key type use a coherent Ord instance. At that
-// boundary, reuse the larger tree and insert only the smaller side. Keep the
-// raw UnionWith method above for trees that may have different orderings.
 func unionWithSameOrdering(left, right *BTree, f CombineFn) *BTree {
-	// Overlapping keys need two updates below. Keep the original path for
-	// similarly sized maps; a fourfold imbalance also wins with full overlap.
-	if left.size == 0 || left.size > right.size/4 {
-		return left.UnionWith(right, f)
+	if left == nil || left.raw == nil || left.raw.Size() == 0 {
+		return right
 	}
-
-	return asTree(left.Foldl(func(acc, key, value interface{}) interface{} {
-		tree := asTree(acc)
-		if existing, ok := tree.Lookup(key); ok {
-			// Insert preserves an existing key. Replace it explicitly so an
-			// Ord-equivalent key still has the left map's representative.
-			return tree.Delete(key).Insert(key, f(value, existing))
-		}
-		return tree.Insert(key, value)
-	}, right))
+	if right == nil || right.raw == nil || right.raw.Size() == 0 {
+		return left
+	}
+	nr := left.raw.UnionWithCmp(right.raw, wrapCompare(left.compare), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a), fromMapVal(b)))
+	}, true)
+	return &BTree{raw: nr, compare: left.compare}
 }
 
 func (t *BTree) IntersectionWith(other *BTree, f CombineFn) *BTree {
-	res := newBTree(t.compare)
-	if t.size == 0 || other.size == 0 {
-		return res
+	if t == nil || t.raw == nil || t.raw.Size() == 0 || other == nil || other.raw == nil || other.raw.Size() == 0 {
+		return newBTree(t.compare)
 	}
-
-	smaller, larger := t, other
-	if t.size > other.size {
-		smaller, larger = other, t
-	}
-
-	finalRes := smaller.Foldl(func(acc, key, value interface{}) interface{} {
-		tree := asTree(acc)
-		if otherVal, ok := larger.Lookup(key); ok {
-			var newVal interface{}
-			if smaller == t {
-				newVal = f(value, otherVal)
-			} else {
-				newVal = f(otherVal, value)
-			}
-			return tree.Insert(key, newVal)
-		}
-		return tree
-	}, res)
-
-	return asTree(finalRes)
+	nr := t.raw.IntersectionWithCmp(other.raw, wrapCompare(t.compare), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a), fromMapVal(b)))
+	})
+	return &BTree{raw: nr, compare: t.compare}
 }
 
 func (t *BTree) Difference(other *BTree) *BTree {
-	res := t
-	if t.size == 0 || other.size == 0 {
-		return res
+	if t == nil || t.raw == nil || t.raw.Size() == 0 || other == nil || other.raw == nil || other.raw.Size() == 0 {
+		return t
 	}
+	nr := t.raw.DifferenceCmp(other.raw, wrapCompare(t.compare))
+	return &BTree{raw: nr, compare: t.compare}
+}
 
-	finalRes := other.Foldl(func(acc, key, _ interface{}) interface{} {
-		tree := asTree(acc)
-		return tree.Delete(key)
-	}, res)
-
-	return asTree(finalRes)
+func (t *BTree) MapValues(f func(interface{}) interface{}) *BTree {
+	if t == nil || t.raw == nil || t.raw.Size() == 0 {
+		return newBTree(t.compare)
+	}
+	nr := t.raw.MapValues(func(v gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(v)))
+	})
+	return &BTree{raw: nr, compare: t.compare}
 }
 
 // FFI Wrappers
 
-var Empty = func() interface{} {
-	// A dummy cmp function because the BTree struct requires it,
-	// but it will be replaced on the first insert since insert creates a new tree.
-	// Actually, an empty tree does not know its cmp until the first insert!
-	// In our FFI, we pass cmp on EVERY operation.
-	// So newBTree(nil) is fine.
-	return newBTree(nil)
-}()
+var Empty interface{} = gopurs_runtime.OrdMapEmptyVal
 
 func IsEmpty(m interface{}) bool {
-	return asTree(m).Size() == 0
+	return asOrdMap(m).Size() == 0
 }
 
 func Singleton(k interface{}) func(interface{}) interface{} {
+	kv := toMapVal(k)
 	return func(v interface{}) interface{} {
-		return &BTree{
-			root:    &Node{items: []Item{{k, v}}},
-			size:    1,
-			compare: nil, // compare will be injected on next insert
-		}
+		return gopurs_runtime.OrdMapSingletonVal(kv, toMapVal(v))
 	}
+}
+
+func returnMap(m interface{}, nr *gopurs_runtime.OrdMap, cmp CompareFn) interface{} {
+	if _, ok := m.(*BTree); ok {
+		return &BTree{raw: nr, compare: cmp}
+	}
+	return gopurs_runtime.OrdMapVal(nr)
 }
 
 func InsertImpl(compareInt func(interface{}, interface{}) int, k interface{}, v interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	cmp := compareInt
-	if tree.Size() == 0 {
-		return newBTree(cmp).Insert(k, v)
-	}
-	// We must ensure the tree uses the current cmp
-	tree = tree.withCompare(cmp)
-	return tree.Insert(k, v)
+	nr := asOrdMap(m).InsertCmp(toMapVal(k), toMapVal(v), wrapCompare(compareInt))
+	return returnMap(m, nr, compareInt)
 }
 
 func InsertWithImpl(compareInt func(interface{}, interface{}) int, f func(interface{}) func(interface{}) interface{}, k interface{}, v interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	cmp := compareInt
-	if tree.Size() == 0 {
-		return newBTree(cmp).Insert(k, v)
+	om := asOrdMap(m)
+	cmp := wrapCompare(compareInt)
+	kv := toMapVal(k)
+	vv := toMapVal(v)
+	if existing, ok := om.LookupCmp(kv, cmp); ok {
+		nv := toMapVal(f(fromMapVal(existing))(fromMapVal(vv)))
+		return returnMap(m, om.InsertCmp(kv, nv, cmp), compareInt)
 	}
-	tree = tree.withCompare(cmp)
-
-	existing, ok := tree.Lookup(k)
-	if ok {
-		newVal := f(existing)(v)
-		return tree.Insert(k, newVal)
-	}
-	return tree.Insert(k, v)
+	return returnMap(m, om.InsertCmp(kv, vv, cmp), compareInt)
 }
 
 func LookupImpl(just func(interface{}) interface{}, nothing interface{}, compareInt func(interface{}, interface{}) int, k interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	if tree.Size() == 0 {
+	om := asOrdMap(m)
+	if om.Size() == 0 {
 		return nothing
 	}
-	cmp := compareInt
-	tree = tree.withCompare(cmp)
-	val, ok := tree.Lookup(k)
+	val, ok := om.LookupCmp(toMapVal(k), wrapCompare(compareInt))
 	if ok {
-		return just(val)
+		return just(fromMapVal(val))
 	}
 	return nothing
 }
 
-// LookupNative is the raw native-comparator lookup: the comparator is only
-// visible to Go, and absence is reported with a boolean instead of a boxed
-// `Maybe` (whose representation belongs to the caller's backend).
 func LookupNative(compare CompareFn, k interface{}, m interface{}) (interface{}, bool) {
-	tree := asTree(m)
-	if tree.Size() == 0 {
+	om := asOrdMap(m)
+	if om.Size() == 0 {
 		return nil, false
 	}
-	return tree.withCompare(compare).Lookup(k)
+	val, ok := om.LookupCmp(toMapVal(k), wrapCompare(compare))
+	if !ok {
+		return nil, false
+	}
+	return fromMapVal(val), true
 }
 
-// InsertNative is the raw native-comparator insert. As with every other
-// operation the comparator belongs to this call; the shared tree is untouched.
 func InsertNative(compare CompareFn, k interface{}, v interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	if tree.Size() == 0 {
-		return newBTree(compare).Insert(k, v)
-	}
-	return tree.withCompare(compare).Insert(k, v)
+	nr := asOrdMap(m).InsertCmp(toMapVal(k), toMapVal(v), wrapCompare(compare))
+	return returnMap(m, nr, compare)
 }
 
 func LookupNativeImpl(compare CompareFn, just func(interface{}) interface{}, nothing interface{}, k interface{}, m interface{}) interface{} {
@@ -589,13 +301,11 @@ func InsertNativeImpl(compare CompareFn, k interface{}, v interface{}, m interfa
 }
 
 func DeleteImpl(compareInt func(interface{}, interface{}) int, k interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	if tree.Size() == 0 {
-		return m
+	om := asOrdMap(m)
+	if om.Size() == 0 {
+		return gopurs_runtime.OrdMapVal(om)
 	}
-	cmp := compareInt
-	tree = tree.withCompare(cmp)
-	return tree.Delete(k)
+	return gopurs_runtime.OrdMapVal(om.DeleteCmp(toMapVal(k), wrapCompare(compareInt)))
 }
 
 func KeysImpl(m interface{}) []interface{} {
@@ -607,117 +317,73 @@ func ValuesImpl(m interface{}) []interface{} {
 }
 
 func ToArrayImpl(tuple func(interface{}) func(interface{}) interface{}, m interface{}) []interface{} {
-	tree := asTree(m)
-	items := make([]interface{}, 0, tree.Size())
-	tree.Foldl(func(_ interface{}, key, value interface{}) interface{} {
-		items = append(items, tuple(key)(value))
-		return nil
-	}, nil)
+	om := asOrdMap(m)
+	items := make([]interface{}, 0, om.Size())
+	om.FoldlWithKey(gopurs_runtime.Value{}, func(_, k, v gopurs_runtime.Value) gopurs_runtime.Value {
+		items = append(items, tuple(fromMapVal(k))(fromMapVal(v)))
+		return gopurs_runtime.Value{}
+	})
 	return items
 }
 
 func UnionWithImpl(compareInt func(interface{}, interface{}) int, f func(interface{}) func(interface{}) interface{}, m1 interface{}, m2 interface{}) interface{} {
-	t1 := asTree(m1)
-	t2 := asTree(m2)
-	cmp := compareInt
-	t1 = t1.withCompare(cmp)
-	t2 = t2.withCompare(cmp)
-	return unionWithSameOrdering(t1, t2, func(v1, v2 interface{}) interface{} {
-		return f(v1)(v2)
-	})
+	nr := asOrdMap(m1).UnionWithCmp(asOrdMap(m2), wrapCompare(compareInt), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a))(fromMapVal(b)))
+	}, true)
+	return returnMap(m1, nr, compareInt)
 }
 
-// UnionWithNative is UnionWithImpl with a native comparator: the combine
-// callback still crosses the backend boundary, but comparisons never do.
 func UnionWithNative(compare CompareFn, f CombineFn, m1 interface{}, m2 interface{}) interface{} {
-	t1 := asTree(m1).withCompare(compare)
-	t2 := asTree(m2).withCompare(compare)
-	return unionWithSameOrdering(t1, t2, f)
+	nr := asOrdMap(m1).UnionWithCmp(asOrdMap(m2), wrapCompare(compare), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a), fromMapVal(b)))
+	}, true)
+	return returnMap(m1, nr, compare)
 }
 
 func IntersectionWithImpl(compareInt func(interface{}, interface{}) int, f func(interface{}) func(interface{}) interface{}, m1 interface{}, m2 interface{}) interface{} {
-	t1 := asTree(m1)
-	t2 := asTree(m2)
-	cmp := compareInt
-	t1 = t1.withCompare(cmp)
-	t2 = t2.withCompare(cmp)
-	return t1.IntersectionWith(t2, func(v1, v2 interface{}) interface{} {
-		return f(v1)(v2)
+	nr := asOrdMap(m1).IntersectionWithCmp(asOrdMap(m2), wrapCompare(compareInt), func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(a))(fromMapVal(b)))
 	})
+	return returnMap(m1, nr, compareInt)
 }
 
 func DifferenceImpl(compareInt func(interface{}, interface{}) int, m1 interface{}, m2 interface{}) interface{} {
-	t1 := asTree(m1)
-	t2 := asTree(m2)
-	cmp := compareInt
-	t1 = t1.withCompare(cmp)
-	t2 = t2.withCompare(cmp)
-	return t1.Difference(t2)
+	nr := asOrdMap(m1).DifferenceCmp(asOrdMap(m2), wrapCompare(compareInt))
+	return returnMap(m1, nr, compareInt)
 }
 
 func SizeImpl(m interface{}) int {
-	return asTree(m).Size()
-}
-
-func (n *Node) mapValues(f func(interface{}) interface{}) *Node {
-	if n == nil {
-		return nil
-	}
-	newNode := &Node{
-		items:    make([]Item, len(n.items), maxDegree),
-		children: make([]*Node, len(n.children), maxDegree+1),
-	}
-	for i, item := range n.items {
-		newNode.items[i] = Item{Key: item.Key, Value: f(item.Value)}
-	}
-	for i, child := range n.children {
-		newNode.children[i] = child.mapValues(f)
-	}
-	return newNode
-}
-
-func (t *BTree) MapValues(f func(interface{}) interface{}) *BTree {
-	return &BTree{
-		root:    t.root.mapValues(f),
-		size:    t.size,
-		compare: t.compare,
-	}
+	return asOrdMap(m).Size()
 }
 
 func MapImpl(f func(interface{}) interface{}, m interface{}) interface{} {
-	return asTree(m).MapValues(f)
+	nr := asOrdMap(m).MapValues(func(v gopurs_runtime.Value) gopurs_runtime.Value {
+		return toMapVal(f(fromMapVal(v)))
+	})
+	return gopurs_runtime.OrdMapVal(nr)
 }
 
 func FoldlImpl(f func(interface{}) func(interface{}) func(interface{}) interface{}, z interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	return tree.Foldl(func(acc, key, value interface{}) interface{} {
+	return asTree(m).Foldl(func(acc, key, value interface{}) interface{} {
 		return f(acc)(key)(value)
 	}, z)
 }
 
 func FoldrImpl(f func(interface{}) func(interface{}) func(interface{}) interface{}, z interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	return tree.Foldr(func(acc, key, value interface{}) interface{} {
+	return asTree(m).Foldr(func(acc, key, value interface{}) interface{} {
 		return f(acc)(key)(value)
 	}, z)
 }
 
 func FilterKeysImpl(p func(interface{}) interface{}, m interface{}) interface{} {
-	tree := asTree(m)
-	res := newBTree(tree.compare)
-	finalRes := tree.Foldl(func(acc, key, value interface{}) interface{} {
-		accTree := asTree(acc)
-		pv := p(key)
-		var isTrue bool
+	return gopurs_runtime.OrdMapFilterKeys(gopurs_runtime.OrdMapVal(asOrdMap(m)), func(k gopurs_runtime.Value) bool {
+		pv := p(fromMapVal(k))
 		if val, ok := pv.(gopurs_runtime.Value); ok {
-			isTrue = val.IntVal != 0
-		} else {
-			panic("Expected Value from p(key)")
+			return val.IntVal != 0
 		}
-		if isTrue {
-			return accTree.Insert(key, value)
+		if b, ok := pv.(bool); ok {
+			return b
 		}
-		return accTree
-	}, res)
-	return asTree(finalRes)
+		panic("Expected Value or bool from p(key)")
+	})
 }
