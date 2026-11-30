@@ -223,9 +223,9 @@ func (t *BTree) MapValues(f func(interface{}) interface{}) *BTree {
 
 // FFI Wrappers
 
-var Empty interface{} = gopurs_runtime.OrdMapEmptyVal
+var Empty gopurs_runtime.Value = gopurs_runtime.OrdMapEmptyVal
 
-func IsEmpty(m interface{}) bool {
+func IsEmpty(m gopurs_runtime.Value) bool {
 	return asOrdMap(m).Size() == 0
 }
 
@@ -312,8 +312,18 @@ func KeysImpl(m interface{}) []interface{} {
 	return asTree(m).Keys()
 }
 
-func ValuesImpl(m interface{}) []interface{} {
-	return asTree(m).Values()
+func ValuesImpl(m gopurs_runtime.Value) gopurs_runtime.Value {
+	om := asOrdMap(m)
+	n := om.Size()
+	if n == 0 {
+		return gopurs_runtime.Array([]gopurs_runtime.Value{})
+	}
+	values := make([]gopurs_runtime.Value, 0, n)
+	om.FoldlWithKey(gopurs_runtime.Value{}, func(_, _, v gopurs_runtime.Value) gopurs_runtime.Value {
+		values = append(values, v)
+		return gopurs_runtime.Value{}
+	})
+	return gopurs_runtime.Array(values)
 }
 
 func ToArrayImpl(tuple func(interface{}) func(interface{}) interface{}, m interface{}) []interface{} {
@@ -356,34 +366,35 @@ func SizeImpl(m interface{}) int {
 	return asOrdMap(m).Size()
 }
 
-func MapImpl(f func(interface{}) interface{}, m interface{}) interface{} {
+func MapImpl(f gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
 	nr := asOrdMap(m).MapValues(func(v gopurs_runtime.Value) gopurs_runtime.Value {
-		return toMapVal(f(fromMapVal(v)))
+		return gopurs_runtime.Apply(f, v)
 	})
 	return gopurs_runtime.OrdMapVal(nr)
 }
 
-func FoldlImpl(f func(interface{}) func(interface{}) func(interface{}) interface{}, z interface{}, m interface{}) interface{} {
-	return asTree(m).Foldl(func(acc, key, value interface{}) interface{} {
-		return f(acc)(key)(value)
-	}, z)
+func FoldlImpl(f gopurs_runtime.Value, z gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	om := asOrdMap(m)
+	if om.Size() == 0 {
+		return z
+	}
+	return om.FoldlWithKey(z, func(acc, k, v gopurs_runtime.Value) gopurs_runtime.Value {
+		return gopurs_runtime.Apply3(f, acc, k, v)
+	})
 }
 
-func FoldrImpl(f func(interface{}) func(interface{}) func(interface{}) interface{}, z interface{}, m interface{}) interface{} {
-	return asTree(m).Foldr(func(acc, key, value interface{}) interface{} {
-		return f(acc)(key)(value)
-	}, z)
+func FoldrImpl(f gopurs_runtime.Value, z gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	om := asOrdMap(m)
+	if om.Size() == 0 {
+		return z
+	}
+	return om.FoldrWithKey(z, func(acc, k, v gopurs_runtime.Value) gopurs_runtime.Value {
+		return gopurs_runtime.Apply3(f, acc, k, v)
+	})
 }
 
-func FilterKeysImpl(p func(interface{}) interface{}, m interface{}) interface{} {
+func FilterKeysImpl(p gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
 	return gopurs_runtime.OrdMapFilterKeys(gopurs_runtime.OrdMapVal(asOrdMap(m)), func(k gopurs_runtime.Value) bool {
-		pv := p(fromMapVal(k))
-		if val, ok := pv.(gopurs_runtime.Value); ok {
-			return val.IntVal != 0
-		}
-		if b, ok := pv.(bool); ok {
-			return b
-		}
-		panic("Expected Value or bool from p(key)")
+		return gopurs_runtime.Apply(p, k).BoolVal()
 	})
 }
