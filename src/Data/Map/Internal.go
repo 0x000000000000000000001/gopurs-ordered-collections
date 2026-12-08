@@ -398,3 +398,7 @@ func FilterKeysImpl(p gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runti
 		return gopurs_runtime.Apply(p, k).BoolVal()
 	})
 }
+
+func EqImpl(eqK gopurs_runtime.Value, eqV gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) bool {
+	return gopurs_runtime.OrdMapEq(eqK, eqV, m1, m2)
+}

@@ -199,8 +199,10 @@ foreign import filterKeysImpl :: forall k v. (k -> Boolean) -> Map k v -> Map k 
 filterKeys :: forall k v. (k -> Boolean) -> Map k v -> Map k v
 filterKeys = filterKeysImpl
 
+foreign import eqImpl :: forall k v. (k -> k -> Boolean) -> (v -> v -> Boolean) -> Map k v -> Map k v -> Boolean
+
 instance eqMap :: (Eq k, Eq v) => Eq (Map k v) where
-  eq m1 m2 = size m1 == size m2 && keys m1 == keys m2 && values m1 == values m2
+  eq = eqImpl eq eq
 
 instance ordMap :: (Ord k, Ord v) => Ord (Map k v) where
   compare m1 m2 = compare (toUnfoldable m1 :: List (Tuple k v)) (toUnfoldable m2 :: List (Tuple k v))

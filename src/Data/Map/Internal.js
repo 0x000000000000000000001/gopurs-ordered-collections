@@ -13,6 +13,7 @@ export const differenceImpl = function(a, b, c, d) { return [a, b, c, d]; };
 export const sizeImpl = function(a) { return a; };
 
 export const filterKeysImpl = function(a, b) { return [a, b]; };
+export const eqImpl = function(a, b, c, d) { return [a, b, c, d]; };
 export const mapImpl = function(a, b) { return [a, b]; };
 export const foldlImpl = function(a, b, c) { return [a, b, c]; };
 export const foldrImpl = function(a, b, c) { return [a, b, c]; };
